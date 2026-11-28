@@ -1,7 +1,13 @@
+import { handleBackupRoutes, handleBackupScheduled } from './tgbackup.js';
+
 export default {
-  async fetch(request, env) {
+  async scheduled(event, env, ctx) {
+    await handleBackupScheduled(event, env, ctx);
+  },
+
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
-      const reqHeaders = request.headers.get('Access-Control-Request-Headers') || 'Content-Type, Authorization, X-API-Key';
+      const reqHeaders = request.headers.get('Access-Control-Request-Headers') || 'Content-Type, Authorization, X-API-Key, X-Access-Key';
       return new Response(null, {
         headers: {
           'Access-Control-Allow-Origin': '*',
@@ -13,7 +19,7 @@ export default {
     }
 
     try {
-      const response = await this.handleRequest(request, env);
+      const response = await this.handleRequest(request, env, ctx);
       const newResponse = new Response(response.body, response);
       newResponse.headers.set('Access-Control-Allow-Origin', '*');
       return newResponse;
@@ -26,7 +32,7 @@ export default {
     }
   },
 
-  async handleRequest(request, env) {
+  async handleRequest(request, env, ctx) {
     const url = new URL(request.url);
     const pathname = url.pathname;
     const domain = env.DOMAIN || url.host;
@@ -140,6 +146,10 @@ export default {
     if (pathname === '/delete-images') {
       return await handleDeleteImagesRequest(request, DATABASE, USERNAME, PASSWORD);
     }
+
+    // Merged TGbackup Routes (/backup, /api/backup*, /api/verify-chat, /telegram-webhook, /admin/api/backups*)
+    const backupRes = await handleBackupRoutes(request, env, ctx, { USERNAME, PASSWORD, authenticate });
+    if (backupRes) return backupRes;
 
     // Default: Direct Media Delivery & Streaming
     return await handleImageRequest(request, env);
@@ -3313,28 +3323,132 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
       }
     }
   
-    // Developer API Tokens Management
+    // Developer API Tokens & Device Backups Management
     function switchAdminTab(tab) {
       const galleryView = document.getElementById('view-gallery');
+      const backupsView = document.getElementById('view-backups');
       const tokensView = document.getElementById('view-tokens');
       const tabGalleryBtn = document.getElementById('tab-gallery-btn');
+      const tabBackupsBtn = document.getElementById('tab-backups-btn');
       const tabTokensBtn = document.getElementById('tab-tokens-btn');
       const galleryActions = document.getElementById('gallery-actions');
 
+      galleryView.classList.add('hidden');
+      backupsView.classList.add('hidden');
+      tokensView.classList.add('hidden');
+      tabGalleryBtn.classList.remove('active');
+      tabBackupsBtn.classList.remove('active');
+      tabTokensBtn.classList.remove('active');
+
       if (tab === 'gallery') {
         galleryView.classList.remove('hidden');
-        tokensView.classList.add('hidden');
         tabGalleryBtn.classList.add('active');
-        tabTokensBtn.classList.remove('active');
         if (selectedCount > 0) galleryActions.classList.remove('hidden');
+      } else if (tab === 'backups') {
+        backupsView.classList.remove('hidden');
+        tabBackupsBtn.classList.add('active');
+        galleryActions.classList.add('hidden');
+        loadDeviceBackups(0, '');
       } else {
-        galleryView.classList.add('hidden');
         tokensView.classList.remove('hidden');
-        tabGalleryBtn.classList.remove('active');
         tabTokensBtn.classList.add('active');
         galleryActions.classList.add('hidden');
         loadApiKeys();
       }
+    }
+
+    let currentBackupFolderId = 0;
+    async function loadDeviceBackups(folderId = 0, query = '') {
+      currentBackupFolderId = folderId;
+      const body = document.getElementById('backups-table-body');
+      const crumb = document.getElementById('backups-breadcrumb');
+      body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;padding:24px;">Loading...</td></tr>';
+
+      try {
+        const params = new URLSearchParams();
+        if (query) params.set('q', query);
+        else if (folderId > 0) params.set('folder_id', String(folderId));
+        const res = await fetch('/admin/api/backups?' + params.toString());
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || 'Failed to load backups');
+
+        if (data.mode === 'roots') {
+          crumb.innerHTML = '<strong>All Devices &amp; Drives</strong>';
+          if (!data.roots.length) {
+            body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;padding:24px;">No device backups yet. Run the desktop app or visit <a href="/backup" target="_blank">/backup</a>.</td></tr>';
+            return;
+          }
+          body.innerHTML = data.roots.map(function(r) {
+            return '<tr>' +
+              '<td><a href="#" onclick="loadDeviceBackups(' + r.root_id + '); return false;" style="font-weight:600;color:#0969da;text-decoration:none;">💻 ' + escapeHtml(r.device) + ' — ' + escapeHtml(r.root_path) + '</a></td>' +
+              '<td>' + (r.file_count || 0) + ' files</td>' +
+              '<td>' + formatBytes(r.total_bytes || 0) + '</td>' +
+              '<td><button class="btn-copy-token" onclick="loadDeviceBackups(' + r.root_id + ')">Open</button></td>' +
+            '</tr>';
+          }).join('');
+          return;
+        }
+
+        if (data.mode === 'search') {
+          crumb.innerHTML = '<a href="#" onclick="loadDeviceBackups(0); return false;">All Devices</a> &rsaquo; Search: <code>' + escapeHtml(data.query) + '</code>';
+        } else {
+          const f = data.folder;
+          const upBtn = data.parent_id
+            ? '<a href="#" onclick="loadDeviceBackups(' + data.parent_id + '); return false;">&larr; Up</a> | '
+            : '<a href="#" onclick="loadDeviceBackups(0); return false;">&larr; All Devices</a> | ';
+          crumb.innerHTML = upBtn + '<strong>' + escapeHtml(f.device) + '</strong>: <code>' + escapeHtml(f.rel_dir === '.' ? f.root_path : f.root_path + '/' + f.rel_dir) + '</code>';
+        }
+
+        let rowsHtml = '';
+        for (const sf of (data.folders || [])) {
+          rowsHtml += '<tr>' +
+            '<td><a href="#" onclick="loadDeviceBackups(' + sf.id + '); return false;" style="font-weight:600;color:#0969da;text-decoration:none;">📁 ' + escapeHtml(sf.folder_name || sf.rel_dir) + '</a></td>' +
+            '<td>Folder</td><td>-</td>' +
+            '<td><button class="btn-copy-token" onclick="loadDeviceBackups(' + sf.id + ')">Open</button></td>' +
+          '</tr>';
+        }
+        for (const bf of (data.files || [])) {
+          const dlUrl = '/admin/api/backup-download?id=' + bf.file_rowid;
+          rowsHtml += '<tr>' +
+            '<td>📄 ' + escapeHtml(bf.file_name || bf.rel_path) + '<div style="font-size:11px;color:#888;">' + escapeHtml(bf.rel_path) + '</div></td>' +
+            '<td>File</td>' +
+            '<td>' + formatBytes(bf.size || 0) + '</td>' +
+            '<td style="display:flex;gap:6px;">' +
+              '<a class="btn-copy-token" style="text-decoration:none;" href="' + dlUrl + '">Download</a>' +
+              '<button class="btn-revoke" onclick="deleteBackupFile(' + bf.file_rowid + ')">Delete</button>' +
+            '</td>' +
+          '</tr>';
+        }
+        body.innerHTML = rowsHtml || '<tr><td colspan="4" style="text-align:center;color:#888;padding:24px;">Empty folder.</td></tr>';
+      } catch (err) {
+        body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#cf222e;padding:24px;">' + escapeHtml(err.message) + '</td></tr>';
+      }
+    }
+
+    function searchDeviceBackups() {
+      const q = document.getElementById('backup-search-input').value.trim();
+      loadDeviceBackups(0, q);
+    }
+
+    async function deleteBackupFile(fileRowId) {
+      if (!confirm('Move this backed-up file to Recently Deleted in Telegram (auto-purged after 7 days)?')) return;
+      try {
+        const res = await fetch('/admin/api/backup-delete?id=' + fileRowId, { method: 'DELETE' });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || 'Delete failed');
+        const q = document.getElementById('backup-search-input').value.trim();
+        loadDeviceBackups(currentBackupFolderId, q);
+      } catch (err) {
+        alert('Delete failed: ' + err.message);
+      }
+    }
+
+    function formatBytes(b) {
+      if (!b) return '0 B';
+      if (b < 1024) return b + ' B';
+      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+      if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+      return (b / 1073741824).toFixed(2) + ' GB';
     }
 
     async function loadApiKeys() {
@@ -3449,8 +3563,10 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
     <div class="header">
       <div class="header-left">
         <div class="nav-tabs">
-          <button id="tab-gallery-btn" class="nav-tab active" onclick="switchAdminTab('gallery')">Media Gallery (<span id="total-count">${totalCount}</span>)</button>
+          <button id="tab-gallery-btn" class="nav-tab active" onclick="switchAdminTab('gallery')">☁️ Cloud Storage (<span id="total-count">${totalCount}</span>)</button>
+          <button id="tab-backups-btn" class="nav-tab" onclick="switchAdminTab('backups')">💻 Device Backups</button>
           <button id="tab-tokens-btn" class="nav-tab" onclick="switchAdminTab('tokens')">Developer API Tokens</button>
+          <a href="/backup" target="_blank" class="nav-link">Device Backup Uploader &rarr;</a>
           <a href="/pricing" target="_blank" class="nav-link">Pricing & Plans &rarr;</a>
           <a href="/docs" target="_blank" class="nav-link">API Docs &rarr;</a>
           <a href="/request-api" target="_blank" class="nav-link">Request Key &rarr;</a>
@@ -3485,6 +3601,38 @@ async function generateAdminPage(DATABASE, domain = 'media-hosting.dhyeyp254.wor
       </div>
       <div id="end-message" class="end-message hidden">
         <p>All files loaded</p>
+      </div>
+    </div>
+
+    <!-- Device Backups View (Google Drive style) -->
+    <div id="view-backups" class="hidden">
+      <div class="token-section">
+        <div class="token-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+            <h3 style="margin:0;">Device Backups (PC / Laptop / Mobile)</h3>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input type="text" id="backup-search-input" class="token-input" style="min-width:240px;" placeholder="Fuzzy search files or folders (e.g. bueger)..." onkeydown="if(event.key==='Enter')searchDeviceBackups()" />
+              <button class="btn-primary" onclick="searchDeviceBackups()">Search</button>
+              <button class="btn-copy-token" style="padding:8px 12px;" onclick="document.getElementById('backup-search-input').value='';loadDeviceBackups(0,'')">All Devices</button>
+            </div>
+          </div>
+          <div id="backups-breadcrumb" style="font-size:13px;color:#57606a;margin-bottom:10px;">All Devices &amp; Drives</div>
+          <div class="table-responsive">
+            <table class="token-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Type</th>
+                  <th>Size</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="backups-table-body">
+                <tr><td colspan="4" style="text-align:center;color:#888;padding:24px;">Open this tab to load device backups.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </div>
 

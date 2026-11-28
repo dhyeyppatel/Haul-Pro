@@ -3,3 +3,9 @@ wrangler.toml
 newUI.txt
 .env
 __pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.build-venv/
+backup_state.db*

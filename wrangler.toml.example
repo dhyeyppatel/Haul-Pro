@@ -18,3 +18,7 @@ TG_BOT_TOKEN = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz" # Telegram Bot API token 
 TG_CHAT_ID = "-1001234567890" # Telegram Channel / Group ID where media is stored
 MAX_SIZE_MB = "20" # Optional: Max upload file size in MB (default: 20)
 API_KEY = "" # Optional: Secret developer API Key to restrict /api/1/upload and /api/upload. If left blank, API uploads are open.
+
+# Auto-purge "Recently Deleted" device backup items after 7 days
+[triggers]
+crons = ["0 */6 * * *"]
